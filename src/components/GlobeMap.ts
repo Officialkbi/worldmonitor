@@ -48,6 +48,24 @@ const SAT_TYPE_EMOJI: Record<string, string> = { sar: '\u{1F4E1}', optical: '\u{
 const SAT_TYPE_LABEL: Record<string, string> = { sar: 'SAR Imaging', optical: 'Optical Imaging', military: 'Military', sigint: 'SIGINT' };
 const SAT_OPERATOR_NAME: Record<string, string> = { CN: 'China', RU: 'Russia', US: 'United States', EU: 'ESA / EU', KR: 'South Korea', IN: 'India', TR: 'Turkey', OTHER: 'Other' };
 
+const LANDMARK_PRESETS: LandmarkPreset[] = [
+  { key: 'KeyQ', label: 'New York City', lat: 40.758, lng: -73.9855, altitude: 0.12, osmVolumeHeight: 381 },
+  { key: 'KeyW', label: 'London', lat: 51.5007, lng: -0.1246, altitude: 0.12, osmVolumeHeight: 96 },
+  { key: 'KeyE', label: 'Dubai', lat: 25.1972, lng: 55.2744, altitude: 0.12, osmVolumeHeight: 828 },
+  { key: 'KeyR', label: 'Singapore', lat: 1.2836, lng: 103.8607, altitude: 0.12, osmVolumeHeight: 290 },
+  { key: 'KeyT', label: 'Tokyo', lat: 35.7101, lng: 139.8107, altitude: 0.12, osmVolumeHeight: 634 },
+];
+
+const SENSOR_MODES: SensorMode[] = ['standard', 'crt', 'nvg', 'thermal'];
+
+const TIMELINE_EVENTS: FusionTimelineEvent[] = [
+  { minute: 0, label: 'Baseline surveillance / current live feed' },
+  { minute: 45, label: 'Commercial corridor reroute initiated' },
+  { minute: 120, label: 'Military aircraft activity spike' },
+  { minute: 210, label: 'Satellite overpass + maritime anomaly correlation' },
+  { minute: 360, label: 'Seismic event and no-fly advisories propagated' },
+];
+
 // ─── Marker discriminated union ─────────────────────────────────────────────
 interface BaseMarker {
   _kind: string;
@@ -337,6 +355,22 @@ interface GlobeControlsLike {
   enableDamping: boolean;
 }
 
+type SensorMode = 'standard' | 'crt' | 'nvg' | 'thermal';
+
+interface LandmarkPreset {
+  key: 'KeyQ' | 'KeyW' | 'KeyE' | 'KeyR' | 'KeyT';
+  label: string;
+  lat: number;
+  lng: number;
+  altitude: number;
+  osmVolumeHeight: number;
+}
+
+interface FusionTimelineEvent {
+  minute: number;
+  label: string;
+}
+
 export class GlobeMap {
   private container: HTMLElement;
   private globe: GlobeInstance | null = null;
@@ -430,6 +464,18 @@ export class GlobeMap {
 
   // Callbacks
   private onLayerChangeCb: ((layer: keyof MapLayers, enabled: boolean, source: 'user' | 'programmatic') => void) | null = null;
+
+  private hotkeyHandler: ((event: KeyboardEvent) => void) | null = null;
+  private sensorMode: SensorMode = 'standard';
+  private sensorSensitivity = 0.55;
+  private sensorPixelation = 0.2;
+  private sensorNoise = 0.35;
+  private bloomIntensity = 0.3;
+  private sharpenIntensity = 0.2;
+  private timelineScrubberEl: HTMLInputElement | null = null;
+  private timelineReadoutEl: HTMLElement | null = null;
+  private playbackRateEl: HTMLInputElement | null = null;
+  private timelinePlaybackTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(container: HTMLElement, initialState: MapContainerState) {
     this.container = container;
@@ -690,6 +736,8 @@ export class GlobeMap {
     // Add overlay UI (zoom controls + layer panel)
     this.createControls();
     this.createLayerToggles();
+    this.createVisualHud();
+    this.bindHotkeys();
 
     // Load static datasets
     this.setHotspots(INTEL_HOTSPOTS);
@@ -1283,6 +1331,119 @@ export class GlobeMap {
     this.layerTogglesEl = el;
   }
 
+
+  private createVisualHud(): void {
+    const el = document.createElement('div');
+    el.className = 'globe-visual-hud';
+    el.innerHTML = `
+      <div class="globe-visual-title">Sensor & Timeline</div>
+      <label class="globe-visual-row">Mode
+        <select class="globe-sensor-mode">
+          <option value="standard">Standard</option>
+          <option value="crt">CRT</option>
+          <option value="nvg">Night Vision</option>
+          <option value="thermal">Thermal / FLIR</option>
+        </select>
+      </label>
+      <label class="globe-visual-row">Sensitivity <input type="range" class="sensor-sensitivity" min="0" max="1" step="0.01" value="${this.sensorSensitivity}"></label>
+      <label class="globe-visual-row">Pixelation <input type="range" class="sensor-pixelation" min="0" max="1" step="0.01" value="${this.sensorPixelation}"></label>
+      <label class="globe-visual-row">Noise <input type="range" class="sensor-noise" min="0" max="1" step="0.01" value="${this.sensorNoise}"></label>
+      <label class="globe-visual-row">Bloom <input type="range" class="sensor-bloom" min="0" max="1" step="0.01" value="${this.bloomIntensity}"></label>
+      <label class="globe-visual-row">Sharpen <input type="range" class="sensor-sharpen" min="0" max="1" step="0.01" value="${this.sharpenIntensity}"></label>
+      <label class="globe-visual-row">Playback speed (minutes/sec)
+        <input type="range" class="timeline-speed" min="1" max="30" step="1" value="15">
+      </label>
+      <label class="globe-visual-row">Timeline
+        <input type="range" class="timeline-scrubber" min="0" max="720" step="1" value="0">
+      </label>
+      <div class="timeline-readout">T+00m · ${TIMELINE_EVENTS[0]?.label ?? ''}</div>
+      <button class="map-btn timeline-play">▶</button>
+    `;
+    this.container.appendChild(el);
+
+    const modeSelect = el.querySelector('.globe-sensor-mode') as HTMLSelectElement | null;
+    modeSelect?.addEventListener('change', () => {
+      const mode = modeSelect.value as SensorMode;
+      if (!SENSOR_MODES.includes(mode)) return;
+      this.sensorMode = mode;
+      this.applyPostProcessingShader();
+    });
+
+    const bindSlider = (selector: string, apply: (v: number) => void) => {
+      const node = el.querySelector(selector) as HTMLInputElement | null;
+      node?.addEventListener('input', () => {
+        apply(Number(node.value));
+        this.applyPostProcessingShader();
+      });
+    };
+    bindSlider('.sensor-sensitivity', (v) => { this.sensorSensitivity = v; });
+    bindSlider('.sensor-pixelation', (v) => { this.sensorPixelation = v; });
+    bindSlider('.sensor-noise', (v) => { this.sensorNoise = v; });
+    bindSlider('.sensor-bloom', (v) => { this.bloomIntensity = v; });
+    bindSlider('.sensor-sharpen', (v) => { this.sharpenIntensity = v; });
+
+    this.timelineScrubberEl = el.querySelector('.timeline-scrubber') as HTMLInputElement | null;
+    this.timelineReadoutEl = el.querySelector('.timeline-readout') as HTMLElement | null;
+    this.playbackRateEl = el.querySelector('.timeline-speed') as HTMLInputElement | null;
+    this.timelineScrubberEl?.addEventListener('input', () => this.updateTimelineReadout(Number(this.timelineScrubberEl?.value ?? 0)));
+
+    const playBtn = el.querySelector('.timeline-play') as HTMLButtonElement | null;
+    playBtn?.addEventListener('click', () => {
+      if (this.timelinePlaybackTimer) {
+        clearInterval(this.timelinePlaybackTimer);
+        this.timelinePlaybackTimer = null;
+        playBtn.textContent = '▶';
+        return;
+      }
+      playBtn.textContent = '⏸';
+      this.timelinePlaybackTimer = setInterval(() => {
+        if (!this.timelineScrubberEl) return;
+        const step = Math.max(1, Number(this.playbackRateEl?.value ?? 15));
+        const max = Number(this.timelineScrubberEl.max);
+        const next = Math.min(max, Number(this.timelineScrubberEl.value) + step);
+        this.timelineScrubberEl.value = String(next);
+        this.updateTimelineReadout(next);
+        if (next >= max && this.timelinePlaybackTimer) {
+          clearInterval(this.timelinePlaybackTimer);
+          this.timelinePlaybackTimer = null;
+          if (playBtn) playBtn.textContent = '▶';
+        }
+      }, 1000);
+    });
+
+    this.applyPostProcessingShader();
+  }
+
+  private updateTimelineReadout(minute: number): void {
+    if (!this.timelineReadoutEl) return;
+    const matching = TIMELINE_EVENTS.filter((e) => e.minute <= minute);
+    const nearest = matching.length ? matching[matching.length - 1] : TIMELINE_EVENTS[0];
+    this.timelineReadoutEl.textContent = `T+${String(minute).padStart(2, '0')}m · ${nearest?.label ?? ''}`;
+  }
+
+  private applyPostProcessingShader(): void {
+    if (!this.container) return;
+    this.container.style.setProperty('--sensor-sensitivity', this.sensorSensitivity.toFixed(2));
+    this.container.style.setProperty('--sensor-pixelation', this.sensorPixelation.toFixed(2));
+    this.container.style.setProperty('--sensor-noise', this.sensorNoise.toFixed(2));
+    this.container.style.setProperty('--sensor-bloom', this.bloomIntensity.toFixed(2));
+    this.container.style.setProperty('--sensor-sharpen', this.sharpenIntensity.toFixed(2));
+    this.container.dataset.sensorMode = this.sensorMode;
+  }
+
+  private bindHotkeys(): void {
+    this.hotkeyHandler = (event: KeyboardEvent) => {
+      if (!event.code.startsWith('Key')) return;
+      const preset = LANDMARK_PRESETS.find((p) => p.key === event.code);
+      if (!preset || !this.globe) return;
+      event.preventDefault();
+      const latOffset = Math.min(0.35, (preset.osmVolumeHeight / 1000) * 0.2);
+      this.globe.pointOfView({ lat: preset.lat + latOffset, lng: preset.lng, altitude: preset.altitude }, 1500);
+      this.showQuickFlash(`${preset.key.replace('Key', '')}: ${preset.label} (OSM 3D centered)`);
+    };
+    document.addEventListener('keydown', this.hotkeyHandler);
+  }
+
   // ─── Flush all current data to globe ──────────────────────────────────────
 
   private flushMarkers(): void {
@@ -1851,6 +2012,14 @@ export class GlobeMap {
     this.layerTogglesEl?.querySelector(`.layer-toggle[data-layer="${layer}"]`)?.classList.toggle('no-data', !hasData);
   }
   public flashAssets(_type: string, _ids: string[]): void {}
+  private showQuickFlash(message: string): void {
+    const flash = document.createElement('div');
+    flash.className = 'globe-hotkey-toast';
+    flash.textContent = message;
+    this.container.appendChild(flash);
+    setTimeout(() => flash.remove(), 1600);
+  }
+
   public flashLocation(lat: number, lon: number, durationMs = 2000): void {
     if (!this.globe || !this.initialized) return;
     const id = `flash-${Date.now()}-${Math.random().toString(36).slice(2)}`;
@@ -2506,6 +2675,11 @@ export class GlobeMap {
     if (this.flushTimer) { clearTimeout(this.flushTimer); this.flushTimer = null; }
     if (this.flushMaxTimer) { clearTimeout(this.flushMaxTimer); this.flushMaxTimer = null; }
     if (this.autoRotateTimer) clearTimeout(this.autoRotateTimer);
+    if (this.hotkeyHandler) { document.removeEventListener('keydown', this.hotkeyHandler); this.hotkeyHandler = null; }
+    if (this.timelinePlaybackTimer) { clearInterval(this.timelinePlaybackTimer); this.timelinePlaybackTimer = null; }
+    this.timelineScrubberEl = null;
+    this.timelineReadoutEl = null;
+    this.playbackRateEl = null;
     this.reversedRingCache.clear();
     this.hideTooltip();
     if (this.satHoverStyle) { this.satHoverStyle.remove(); this.satHoverStyle = null; }
